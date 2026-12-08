@@ -835,3 +835,97 @@ long host_path(long dirfd, const char* path, int follow, char* host) {
     if (outside) return copy(host, PATH_MAX, guest) < 0 ? -ENAMETOOLONG : 0;
     return to_host(guest, follow, host, 0);
 }
+
+/* The symlinks of /proc that are plain ones (their content is a path); the others are magic links. */
+static int proc_plain_link(const char* p) {
+    const char* rest = p + 6; /* after "/proc/" */
+    return same(rest, "self") || same(rest, "thread-self") || same(rest, "mounts") || same(rest, "net");
+}
+
+/* One component at a time, as the kernel's scoped lookup: a ".." stops at the directory (-EXDEV past it), the
+ * content of a symlink continues the walk where the link was. The checks and the open that follows are two steps:
+ * a path changed in between is not caught (Burrow is not a sandbox). */
+long beneath(long dirfd, const char* path, int follow, int no_magic, int no_xdev, char* out) {
+    char rest[PATH_MAX], target[PATH_MAX], host[PATH_MAX];
+    if (path == 0) return -EFAULT;
+    if (path[0] == 0) return -ENOENT;
+    if (path[0] == '/') return -EXDEV;
+    int outside;
+    long r = absolute(dirfd, ".", out, &outside);
+    if (r < 0) return r;
+    if (outside) return -ENOSYS;
+    long n = length_of(out);
+    if (n > 1 && out[n - 1] == '/') out[--n] = 0;
+    const struct bind* home = binding_of(out, n);
+    long rest_length = copy(rest, PATH_MAX, path);
+    if (rest_length < 0) return rest_length;
+    int slash = rest[rest_length - 1] == '/'; /* the last component must be a directory */
+    if (slash) follow = 1;
+    long at = 0, depth = 0, links = 0;
+    for (;;) {
+        while (rest[at] == '/') at++;
+        if (rest[at] == 0) break;
+        long start = at;
+        while (rest[at] != 0 && rest[at] != '/') at++;
+        long length = at - start;
+        const char* c = rest + start;
+        if (length == 1 && c[0] == '.') continue;
+        if (length == 2 && c[0] == '.' && c[1] == '.') {
+            if (depth == 0) return -EXDEV;
+            depth--;
+            while (n > 1 && out[n - 1] != '/') n--;
+            if (n > 1) n--;
+            out[n] = 0;
+            continue;
+        }
+        if (n + 1 + length >= PATH_MAX) return -ENAMETOOLONG;
+        long previous = n;
+        if (n > 1) out[n++] = '/';
+        memcpy(out + n, c, length);
+        n += length;
+        out[n] = 0;
+        depth++;
+        long after = at;
+        while (rest[after] == '/') after++;
+        int last = rest[after] == 0;
+        if (no_xdev && binding_of(out, n) != home) return -EXDEV;
+        if (last && !follow) break;
+        r = host_of(out, n, host);
+        if (r < 0) return r;
+        struct kstat st;
+        r = sys(NR_newfstatat, AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW);
+        if (r == -ENOENT && last) break; /* to be created */
+        if (r < 0) return r;
+        if ((st.mode & S_IFMT) == S_IFLNK) {
+            long t = sys(NR_readlinkat, AT_FDCWD, host, target, PATH_MAX - 1);
+            if (t < 0) return t;
+            target[t] = 0;
+            if (l2s_target(target)) { /* a faked hard link: a file */
+                if (!last) return -ENOTDIR;
+                break;
+            }
+            if (starts_with(out, "/proc/") && !proc_plain_link(out)) return no_magic ? -ELOOP : -EXDEV;
+            if (++links > 40) return -ELOOP;
+            t = unhost(target, t);
+            if (target[0] == '/') return -EXDEV;
+            long tail = rest_length - at;
+            if (t + tail >= PATH_MAX) return -ENAMETOOLONG;
+            memcpy(target + t, rest + at, tail + 1);
+            rest_length = t + tail;
+            memcpy(rest, target, rest_length + 1);
+            at = 0;
+            n = previous; /* the link's content is read from its directory */
+            out[n] = 0;
+            depth--;
+            continue;
+        }
+        if (!last && (st.mode & S_IFMT) != S_IFDIR) return -ENOTDIR;
+        if (last) break;
+    }
+    if (slash && n > 1) {
+        if (n + 1 >= PATH_MAX) return -ENAMETOOLONG;
+        out[n++] = '/';
+        out[n] = 0;
+    }
+    return 0;
+}

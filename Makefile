@@ -26,12 +26,19 @@ SOURCES := $(wildcard src/*.c) src/start.S
 $(OUT): $(SOURCES) src/burrow.h
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SOURCES)
 
-check: $(OUT)
+# tests/openat2-tar: tar's openat2() calls, freestanding as Burrow (tests/openat2.py runs it)
+TEST_FLAGS := --target=$(TARGET) -O2 -Wall -Wextra -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+	-mno-outline-atomics -fuse-ld=lld -static -nostdlib -Wl,--build-id=none -Wl,-z,noexecstack
+
+tests/openat2-tar: tests/openat2-tar.c
+	$(CC) $(TEST_FLAGS) -o $@ $<
+
+check: $(OUT) tests/openat2-tar
 	@test -n "$(ROOTFS)" || { echo "make check ROOTFS=..."; exit 1; }
 	./$(OUT) -r $(ROOTFS) -b /dev -b /proc -b /sys -b $(CURDIR)/tests:/tmp/burrow-tests -w /root -- \
 		/usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh /tmp/burrow-tests/run.sh
 
 clean:
-	rm -f $(OUT)
+	rm -f $(OUT) tests/openat2-tar
 
 .PHONY: check clean

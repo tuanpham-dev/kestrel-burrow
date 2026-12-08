@@ -149,7 +149,10 @@ as that user anyway.
 - `sethostname()` is the host's (`EPERM`): the name changes with `/etc/hostname`
   and a new start.
 - `SEM_UNDO` is not kept: a process killed holding a semaphore leaves it taken.
-- `O_TMPFILE` is refused (`EOPNOTSUPP`) and `openat2()` with resolve flags is
+- `O_TMPFILE` is refused (`EOPNOTSUPP`): programs fall back. `openat2()` with
+  `RESOLVE_BENEATH` (also with `RESOLVE_NO_MAGICLINKS` and `RESOLVE_NO_XDEV`)
+  is resolved for the guest path as the kernel would, in a check before the
+  open: a path changed in between is not caught. Its other resolve flags are
   `ENOSYS`: programs fall back.
 - Chromium's sandbox works through its set-user-ID helper (`chrome-sandbox`,
   shown as root's), without PID or network namespaces: `clone(CLONE_NEWPID)` is
@@ -172,7 +175,8 @@ make check ROOTFS=/path/to/rootfs      # perl and python3 in the rootfs
 ```
 
 The tests run inside a guest (`tests/run.sh`): paths, ids, exec, sockets,
-chroot, mounts, debuggers, SysV IPC, and a Go program when `tests/go/burrowtest`
+chroot, mounts, `openat2()` (with `tests/openat2-tar`, tar's calls, which
+`make check` builds), debuggers, SysV IPC, and a Go program when `tests/go/burrowtest`
 is built (`GOOS=linux GOARCH=arm64 go build -o burrowtest main.go` in
 `tests/go`). The CI runs them on GitHub's arm64 runners with a Debian rootfs.
 

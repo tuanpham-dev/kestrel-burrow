@@ -81,7 +81,10 @@ enum {
 #define O_NOFOLLOW 0100000
 #define O_CLOEXEC 02000000
 #define O_PATH 010000000
+#define RESOLVE_NO_XDEV 0x01
+#define RESOLVE_NO_MAGICLINKS 0x02
 #define RESOLVE_NO_SYMLINKS 0x04
+#define RESOLVE_BENEATH 0x08
 #define RESOLVE_IN_ROOT 0x10
 #define S_IFMT 0170000
 #define S_IFLNK 0120000
@@ -300,6 +303,12 @@ int decode_config(const char* s);
 long guest_absolute(long dirfd, const char* path, char* out);
 long to_host(const char* guest, int follow, char* host, char* resolved);
 long host_path(long dirfd, const char* path, int follow, char* host);
+/* openat2()'s RESOLVE_BENEATH for a guest path (Kestrel): @path below the directory @dirfd, resolved as the
+ * kernel resolves it with that flag, into the guest path @out (every symlink resolved, the last one only with
+ * @follow). -EXDEV for an absolute path, a ".." above the directory, a symlink whose content is absolute or leads
+ * above it, a magic link (-ELOOP with @no_magic) and, with @no_xdev, a binding entered or left; -ENOSYS for a
+ * directory the guest cannot see. */
+long beneath(long dirfd, const char* path, int follow, int no_magic, int no_xdev, char* out);
 long host_to_guest(const char* host, char* out, long size);
 /* Records this process's root after chroot(), for /proc/<pid>/root in other processes. */
 void record_root(void);

@@ -1830,12 +1830,34 @@ static long emulate(long nr, const uint64_t* x) {
     }
     case NR_openat2: {
         const struct open_how* how = (const struct open_how*) x[2];
-        /* RESOLVE_BENEATH and the like would apply to the host path (EXDEV for
-         * an absolute one): say openat2 is missing, and callers (libglnx's,
+        /* The resolve flags would apply to the host path (EXDEV for an
+         * absolute one). RESOLVE_BENEATH, alone or with NO_MAGICLINKS and
+         * NO_XDEV, is resolved here as the kernel would for the guest path
+         * (Kestrel: tar 1.35 of Ubuntu 26.04 and Fedora 45 opens each folder
+         * it extracts into so, with no way back), then opened as openat().
+         * The others say openat2 is missing, and callers (libglnx's,
          * Flatpak's) confine the path themselves. */
         if (how == 0) return -EFAULT;
-        if (how->resolve != 0) return -ENOSYS;
         int follow = !(how->flags & O_NOFOLLOW) && (how->flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
+        if (how->resolve != 0) {
+            uint64_t res = how->resolve;
+            if (!(res & RESOLVE_BENEATH) || (res & ~(uint64_t) (RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV)))
+                return -ENOSYS;
+            long flags = (long) how->flags;
+            if (flags & 020000000 /* __O_TMPFILE */) return -95 /* EOPNOTSUPP, as openat() */;
+            char guest[PATH_MAX], host[PATH_MAX];
+            long r = beneath(dirfd, path, follow, (res & RESOLVE_NO_MAGICLINKS) != 0, (res & RESOLVE_NO_XDEV) != 0, guest);
+            if (r >= 0) r = to_host(guest, follow, host, 0);
+            if (r >= 0) r = ro_open(host, flags);
+            if (r < 0) return r;
+            /* a non-root creator's new file gets its owner stamp, as openat() gives it */
+            struct kstat st;
+            int stamp = (flags & O_CREAT) && id(FSUID) != 0;
+            int existed = stamp && sys(NR_newfstatat, AT_FDCWD, (long) host, (long) &st, 0) == 0;
+            /* (openat(), as Android may trap our openat2) */
+            r = l2s_path_fd(open_as_root(NR_openat, host, flags, flags, (long) how->mode), flags);
+            return stamp && !existed ? own_stamp_fd(r) : r;
+        }
         ON_HOST_RO(follow, ro_open(host, (long) how->flags), l2s_path_fd(open_as_root(NR_openat2, host, (long) how->flags, (long) how, (long) x[3]),
                                     (long) how->flags));
     }
