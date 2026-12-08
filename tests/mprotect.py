@@ -7,7 +7,8 @@
 # - the pages that are not the file's any more do not write through to it.
 # PROT_BTI (arm64 branch protection) is dropped for Wine's programs only (a path below a wine/ directory, wine64 and the
 # like by base name, or BURROW_NO_BTI=1 in the environment) and kept for all others: after mprotect(PROT_EXEC|PROT_BTI)
-# the "bt" flag shows in /proc/self/smaps in the one and not in the other; what Wine starts does not inherit it.
+# the "bt" flag shows in /proc/self/smaps in the one and not in the other; what Wine starts does not inherit it. On a
+# CPU without BTI the kept flag shows as the kernel refusing mprotect(PROT_BTI) with EINVAL instead.
 import ctypes
 import ctypes.util
 import errno
@@ -20,6 +21,8 @@ import tempfile
 
 fails = 0
 PROT_BTI = 0x10
+AT_HWCAP2 = 26
+HWCAP2_BTI = 1 << 17
 
 
 def bti_flag():
@@ -126,19 +129,24 @@ def run(argv, env=None):
     return p.stdout.strip().split("\n")[-1] if p.returncode == 0 else "exit %d" % p.returncode
 
 
+_getauxval = ctypes.CDLL(None).getauxval
+_getauxval.restype = ctypes.c_ulong
+_getauxval.argtypes = [ctypes.c_ulong]
+
+
 def has_bti():
     """The CPU and kernel support branch protection (HWCAP2_BTI in AT_HWCAP2); without it the kernel refuses PROT_BTI."""
-    getauxval = ctypes.CDLL(None).getauxval
-    getauxval.restype = ctypes.c_ulong
-    getauxval.argtypes = [ctypes.c_ulong]
-    return bool(getauxval(26) & (1 << 17))
+    return bool(_getauxval(AT_HWCAP2) & HWCAP2_BTI)
 
 
 def keeps(result, what):
+    """An ordinary program's PROT_BTI reaches the kernel. With BTI the pages get the "bt" flag; without it
+    mprotect(PROT_BTI) is refused with EINVAL (arm64 accepts the bit only when the CPU supports BTI) while mmap()
+    ignores it, so "bti -1 0 0" still shows the flag was passed through, and "bti 0 0 0" would mean it was dropped."""
     if has_bti():
         ok(result == "bti 0 1 1", "%s (%s)" % (what, result))
     else:
-        print("skip %s: this CPU has no BTI (%s)" % (what, result))
+        ok(result == "bti -1 0 0", "%s, refused by a CPU without BTI (%s)" % (what, result))
 
 
 if arm:
