@@ -19,10 +19,10 @@ extern char burrow_gadget[], burrow_probe[], burrow_sigreturn[];
 
 static const uint16_t trapped[] = {
     NR_setxattr, NR_lsetxattr, NR_getxattr, NR_lgetxattr, NR_listxattr, NR_llistxattr, NR_removexattr,
-    NR_lremovexattr, NR_getcwd, NR_inotify_add_watch, NR_mknodat, NR_mkdirat, NR_unlinkat, NR_symlinkat,
+    NR_lremovexattr, NR_getcwd, NR_fchdir, NR_inotify_add_watch, NR_mknodat, NR_mkdirat, NR_unlinkat, NR_symlinkat,
     NR_linkat, NR_renameat, NR_statfs, NR_fstatfs, NR_truncate, NR_faccessat, NR_chdir, NR_fchmodat, NR_fchownat, NR_fchown,
-    NR_openat, NR_readlinkat, NR_getdents64, NR_newfstatat, NR_fstat, NR_utimensat, NR_rt_sigaction, NR_rt_sigprocmask,
-    NR_rt_sigreturn,
+    NR_openat, NR_readlinkat, NR_getdents64, NR_newfstatat, NR_fstat, NR_utimensat, NR_rt_sigaction,
+    NR_rt_sigreturn, /* rt_sigprocmask: only a call that may block SIGSYS, see the filter */
     NR_setregid, NR_setgid, NR_setreuid, NR_setuid, NR_setresuid, NR_getresuid, NR_setresgid, NR_getresgid,
     NR_setfsuid, NR_setfsgid, NR_getgroups, NR_setgroups, NR_uname, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_bind, NR_connect,
     NR_execve, NR_renameat2, NR_execveat, NR_statx, NR_openat2, NR_faccessat2, NR_fchmodat2, NR_sendmsg,
@@ -71,7 +71,7 @@ struct sock_fprog {
  * 5.11), and it runs no filter at all for those syscalls, Android's neither. */
 long install_filter(void) {
     uint64_t gadget = (uint64_t) burrow_gadget;
-    struct sock_filter f[N_TRAPPED + 100];
+    struct sock_filter f[N_TRAPPED + 128];
     int i = 0;
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 4}; /* arch */
     f[i++] = (struct sock_filter){JEQ, 1, 0, AUDIT_ARCH_AARCH64};
@@ -159,7 +159,19 @@ long install_filter(void) {
     f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half */
     f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, 0 /* PTRACE_TRACEME */};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
-    for (unsigned t = 0; t < N_TRAPPED; t++) f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, trapped[t]};
+    /* Kestrel: rt_sigprocmask() traps only when it may block SIGSYS (do_sigprocmask()): SIG_UNBLOCK and a call
+     * without a new set (a query) cannot, and go to the kernel. */
+    f[i++] = (struct sock_filter){JEQ, 0, 7, NR_rt_sigprocmask};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 16}; /* args[0], low half: how */
+    f[i++] = (struct sock_filter){JEQ, 4, 0, 1 /* SIG_UNBLOCK */};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 24}; /* args[1], low half: set */
+    f[i++] = (struct sock_filter){JSET, TO_TRAP, 0, 0xffffffffu};
+    f[i++] = (struct sock_filter){LD_ABS, 0, 0, 28}; /* high half */
+    f[i++] = (struct sock_filter){JSET, TO_TRAP, 0, 0xffffffffu};
+    f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
+    for (unsigned t = 0; t < N_TRAPPED; t++)
+        if (trapped[t] != NR_fchdir || cfg.pathgen[0]) /* fchdir: only for the working directory cache (-g) */
+            f[i++] = (struct sock_filter){JEQ, TO_TRAP, 0, trapped[t]};
     f[i++] = (struct sock_filter){RET, 0, 0, RET_ALLOW};
     /* The trap, unless the call comes from Burrow's gadget (allowed) or its probe (an errno of ours). */
     uint64_t probe = (uint64_t) burrow_probe;
@@ -485,7 +497,161 @@ static int own_get_fd(long fd, struct own* o) {
     return r == (long) sizeof *o && o->magic == OWN_MAGIC ? 0 : -1;
 }
 
+/* -- Owner cache (Kestrel) ----------------------------------------------------------------
+ * Every stat reads the owner record (a getxattr, which walks the path again in the kernel). The
+ * answers are kept in a table shared by every guest process, a mapping of the path cache's counter
+ * file after its first page, keyed by the file's device, inode and change time: setting the
+ * attribute, chown() and chmod() all change the change time, so a changed record never matches its
+ * entry. Not on f2fs (Android's /data): its setxattr() leaves the change time, so the key also holds
+ * a counter that every write of a record bumps (the second word of the counter page; only Burrow
+ * writes records: the guest's own calls for the attribute are refused), read before the getxattr()
+ * whose answer is kept. The change time stays in the key for a file replaced by another one with the
+ * same inode number; it is the kernel's coarse clock, a few milliseconds a tick, so an answer is kept
+ * only when the change time is at least two seconds old (git's rule for racy index entries). A slot holds a checksum of its words, not a
+ * sequence word: a process killed while writing it leaves a slot that never matches, not one that
+ * is locked for ever. Without -g there is no table. */
+#define OWNCACHE_SLOTS 16384
+#define OWNCACHE_OFFSET 4096
+struct ownkey { uint64_t dev, ino, ctime, ctime_ns, gen; };
+struct ownslot { uint64_t check, dev, ino, ctime, ctime_ns, gen, have, rec[2]; };
+#define OWNSLOT_WORDS 8
+
+/* The owner store's counter, 0 if there is none (no cache then). */
+static uint64_t* own_gen(void) {
+    uint64_t* page = pathcache_page();
+    return page ? page + 1 : 0;
+}
+
+static void own_changed(void) {
+    uint64_t* g = own_gen();
+    if (g) __atomic_add_fetch(g, 1, __ATOMIC_ACQ_REL);
+}
+
+void owncache_forget(void) { own_changed(); }
+static struct ownslot* volatile owncache; /* 0 until mapped, (struct ownslot*) 1 if unavailable */
+
+static struct ownslot* own_table(void) {
+    struct ownslot* t = owncache;
+    if (t == (struct ownslot*) 1) return 0;
+    if (t) return t;
+    t = (struct ownslot*) 1;
+    long size = OWNCACHE_OFFSET + (long) sizeof(struct ownslot) * OWNCACHE_SLOTS;
+    long fd = cfg.pathgen[0] ? sys(NR_openat, AT_FDCWD, (long) cfg.pathgen, O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
+    if (fd >= 0) {
+        struct kstat st;
+        if (sys(NR_fstat, fd, &st, 0, 0) == 0 && (st.size >= size || sys(46 /* NR_ftruncate */, fd, size, 0, 0) == 0)) {
+            long m = sys6(NR_mmap, 0, size - OWNCACHE_OFFSET, PROT_READ | PROT_WRITE, MAP_SHARED, fd, OWNCACHE_OFFSET);
+            if (!(m < 0 && m > -4096)) t = (struct ownslot*) m;
+        }
+        sys(NR_close, fd, 0, 0, 0);
+    }
+    owncache = t;
+    return t == (struct ownslot*) 1 ? 0 : t;
+}
+
+static uint64_t own_check(const uint64_t* w) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < OWNSLOT_WORDS; i++) h = (h ^ w[i]) * 0x100000001b3ull, h ^= h >> 29;
+    return h | 1; /* never 0, the mark of a slot being written */
+}
+
+static struct ownslot* own_slot(struct ownslot* t, const struct ownkey* k) {
+    uint64_t h = (k->ino * 0x9e3779b97f4a7c15ull) ^ (k->dev * 0xc2b2ae3d27d4eb4full);
+    return &t[(h ^ (h >> 31)) % OWNCACHE_SLOTS];
+}
+
+/* 1: a record (in @o), 0: none, -1: not known. */
+static int own_lookup(const struct ownkey* k, struct own* o) {
+    struct ownslot* t = k ? own_table() : 0;
+    if (!t) return -1;
+    struct ownslot* s = own_slot(t, k);
+    uint64_t c = __atomic_load_n(&s->check, __ATOMIC_ACQUIRE), w[OWNSLOT_WORDS];
+    for (int i = 0; i < OWNSLOT_WORDS; i++) w[i] = __atomic_load_n(&(&s->dev)[i], __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (c == 0 || __atomic_load_n(&s->check, __ATOMIC_RELAXED) != c || own_check(w) != c) return -1;
+    if (w[0] != k->dev || w[1] != k->ino || w[2] != k->ctime || w[3] != k->ctime_ns || w[4] != k->gen) return -1;
+    if (!w[5]) return 0;
+    memcpy(o, &w[6], sizeof *o);
+    return o->magic == OWN_MAGIC ? 1 : -1;
+}
+
+static void own_remember(const struct ownkey* k, int have, const struct own* o) {
+    struct ownslot* t = k ? own_table() : 0;
+    if (!t) return;
+    struct { int64_t sec, nsec; } now;
+    if (sys(113 /* clock_gettime */, 0 /* CLOCK_REALTIME */, &now, 0, 0) < 0 || (int64_t) k->ctime > now.sec - 2) return;
+    uint64_t w[OWNSLOT_WORDS] = {k->dev, k->ino, k->ctime, k->ctime_ns, k->gen, (uint64_t) have, 0, 0};
+    if (have) memcpy(&w[6], o, sizeof *o);
+    struct ownslot* s = own_slot(t, k);
+    __atomic_store_n(&s->check, 0, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (int i = 0; i < OWNSLOT_WORDS; i++) __atomic_store_n(&(&s->dev)[i], w[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&s->check, own_check(w), __ATOMIC_RELEASE);
+}
+
+/* The key of a stat()'s or a statx()'s result, with the owner counter as it is now (before the getxattr());
+ * 0 (no key) when there is no counter or statx() did not give the fields. */
+static const struct ownkey* own_key_stat(const struct kstat* st, struct ownkey* k) {
+    uint64_t* g = own_gen();
+    if (!g) return 0;
+    k->gen = __atomic_load_n(g, __ATOMIC_ACQUIRE);
+    uint64_t major = ((st->dev >> 8) & 0xfff) | ((st->dev >> 32) & ~0xfffull);
+    uint64_t minor = (st->dev & 0xff) | ((st->dev >> 12) & ~0xffull);
+    k->dev = major << 32 | (minor & 0xffffffffull);
+    k->ino = st->ino;
+    k->ctime = (uint64_t) st->times[4];
+    k->ctime_ns = (uint64_t) st->times[5];
+    return k;
+}
+
+static const struct ownkey* own_key_statx(const struct kstatx* stx, struct ownkey* k) {
+    uint64_t* g = own_gen();
+    if (!g || (stx->mask & (0x80u /* STATX_CTIME */ | 0x100u /* STATX_INO */)) != (0x80u | 0x100u)) return 0;
+    k->gen = __atomic_load_n(g, __ATOMIC_ACQUIRE);
+    k->dev = (uint64_t) stx->dev_major << 32 | stx->dev_minor;
+    k->ino = stx->ino;
+    k->ctime = (uint64_t) stx->times[4]; /* atime, btime, ctime: 16 bytes each */
+    k->ctime_ns = (uint64_t) (uint32_t) stx->times[5];
+    return k;
+}
+
+/* own_get_path() and own_get_fd() for the file whose stat gave @k (0: no cache). */
+static int own_answer(const struct ownkey* k, long r, struct own* o) {
+    int have = r == (long) sizeof *o && o->magic == OWN_MAGIC;
+    if (have || r == -ENODATA || r == -EOPNOTSUPP || r >= 0) own_remember(k, have, o);
+    return have ? 0 : -1;
+}
+
+static int own_get_path_k(const char* host, const struct ownkey* k, struct own* o) {
+    int c = own_lookup(k, o);
+    if (c >= 0) return c ? 0 : -1;
+    return own_answer(k, sys6(NR_getxattr, (long) host, (long) OWN_XATTR, (long) o, sizeof *o, 0, 0), o);
+}
+
+static int own_get_fd_k(long fd, const struct ownkey* k, struct own* o) {
+    int c = own_lookup(k, o);
+    if (c >= 0) return c ? 0 : -1;
+    long r = sys6(NR_fgetxattr, fd, (long) OWN_XATTR, (long) o, sizeof *o, 0, 0);
+    if (r == -EBADF) { /* O_PATH descriptors: go through /proc/self/fd */
+        char p[32] = "/proc/self/fd/";
+        format_unsigned(p + 14, (unsigned long) fd);
+        r = sys6(NR_getxattr, (long) p, (long) OWN_XATTR, (long) o, sizeof *o, 0, 0);
+    }
+    return own_answer(k, r, o);
+}
+
+static long own_set_path_now(const char* host, int follow, const struct own* o);
+
+/* Every write of a record bumps the owner counter, before (a reader between the write and the bump keeps a
+ * stale answer under the old counter, which the bump then retires) and after. */
 static long own_set_path(const char* host, int follow, const struct own* o) {
+    own_changed();
+    long r = own_set_path_now(host, follow, o);
+    own_changed();
+    return r;
+}
+
+static long own_set_path_now(const char* host, int follow, const struct own* o) {
     long r = sys6(follow ? NR_setxattr : NR_lsetxattr, (long) host, (long) OWN_XATTR, (long) o, sizeof *o, 0, 0);
     if (r != -EACCES) return r;
     /* User attributes need write permission: a read-only file of the app's (dpkg unpacks some
@@ -499,7 +665,9 @@ static long own_set_path(const char* host, int follow, const struct own* o) {
 }
 
 static long own_set_fd(long fd, const struct own* o) {
+    own_changed();
     long r = sys6(NR_fsetxattr, fd, (long) OWN_XATTR, (long) o, sizeof *o, 0, 0);
+    own_changed();
     if (r == -EBADF || r == -EACCES) {
         char p[32] = "/proc/self/fd/";
         format_unsigned(p + 14, (unsigned long) fd);
@@ -848,7 +1016,8 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
         r = sys(NR_newfstatat, dirfd, path, st, flags);
         struct own o;
-        if (r == 0 && (st->mode & S_IFMT) != S_IFLNK && own_get_fd(dirfd, &o) == 0) { fake_stat_own(r, st, &o); return r; }
+        struct ownkey k;
+        if (r == 0 && (st->mode & S_IFMT) != S_IFLNK && own_get_fd_k(dirfd, own_key_stat(st, &k), &o) == 0) { fake_stat_own(r, st, &o); return r; }
     } else {
         char host[PATH_MAX];
         r = stat_host(dirfd, path, 0, host, st);
@@ -857,7 +1026,8 @@ static long do_stat(long dirfd, const char* path, struct kstat* st, long flags) 
         if (r == 0 && (st->mode & S_IFMT) == S_IFLNK && !l2s_stat(host, st) && !(flags & AT_SYMLINK_NOFOLLOW))
             r = stat_host(dirfd, path, 1, host, st), followed = 1;
         struct own o;
-        if (r == 0 && (st->mode & S_IFMT) != S_IFLNK && own_get_path(host, 1, &o) == 0) {
+        struct ownkey k;
+        if (r == 0 && (st->mode & S_IFMT) != S_IFLNK && own_get_path_k(host, own_key_stat(st, &k), &o) == 0) {
             (void) followed;
             fake_stat_own(r, st, &o);
             return r;
@@ -904,7 +1074,8 @@ static long do_statx_own(long dirfd, const char* path, long flags, long mask, st
     if (empty(path) && (flags & AT_EMPTY_PATH)) {
         r = sys6(NR_statx, dirfd, (long) path, flags, mask, (long) stx, 0);
         struct own o;
-        if (r == 0 && (stx->mode & S_IFMT) != S_IFLNK && own_get_fd(dirfd, &o) == 0) { fake_statx_own(r, stx, &o); return r; }
+        struct ownkey k;
+        if (r == 0 && (stx->mode & S_IFMT) != S_IFLNK && own_get_fd_k(dirfd, own_key_statx(stx, &k), &o) == 0) { fake_statx_own(r, stx, &o); return r; }
     } else {
         char host[PATH_MAX];
         long nofollow = (flags & ~AT_EMPTY_PATH) | AT_SYMLINK_NOFOLLOW;
@@ -914,7 +1085,8 @@ static long do_statx_own(long dirfd, const char* path, long flags, long mask, st
             !(flags & AT_SYMLINK_NOFOLLOW))
             r = statx_host(dirfd, path, 1, flags, mask, host, stx);
         struct own o;
-        if (r == 0 && (stx->mode & S_IFMT) != S_IFLNK && own_get_path(host, 1, &o) == 0) {
+        struct ownkey k;
+        if (r == 0 && (stx->mode & S_IFMT) != S_IFLNK && own_get_path_k(host, own_key_statx(stx, &k), &o) == 0) {
             fake_statx_own(r, stx, &o);
             return r;
         }
@@ -1541,6 +1713,7 @@ static int may_mount(void) { return id(EUID) == 0 || own_namespace; }
 
 static long do_unshare(long flags) {
     if (flags & (0x00020000 /* CLONE_NEWNS */ | 0x10000000 /* CLONE_NEWUSER */)) own_namespace = 1;
+    if (flags & 0x200 /* CLONE_FS */) cwd_disable(); /* this thread's working directory is its own now */
     return 0;
 }
 
@@ -1556,6 +1729,7 @@ static int fs_parent; /* this process is such a child */
 static long do_clone(struct kucontext* uc) {
     uint64_t* x = uc->mcontext.regs;
     long r = sys6(NR_clone, (long) x[0], 0, (long) x[2], (long) x[3], (long) x[4], 0);
+    if (r >= 0) cwd_disable(); /* both processes: the working directory is shared, the memory is not */
     if (r == 0) {
         fs_parent = 1;
         cfg.fs_child = 0;
@@ -1723,6 +1897,7 @@ static long do_mprotect(const uint64_t* x) {
  * old one are followed by their host paths (path.c). */
 static long do_chroot(const char* path) {
     pathcache_invalidate();
+    cwd_forget();
     char host[PATH_MAX], absolute[PATH_MAX], guest[PATH_MAX], root[sizeof(cfg.root)];
     if (!may_mount()) return -EPERM;
     if (path == 0) return -EFAULT;
@@ -1871,7 +2046,8 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_fstat: {
         long r = sys(NR_fstat, x[0], x[1], 0, 0);
         struct own o;
-        if (r == 0 && own_get_fd(x[0], &o) == 0) fake_stat_own(r, (struct kstat*) x[1], &o);
+        struct ownkey k;
+        if (r == 0 && own_get_fd_k(x[0], own_key_stat((struct kstat*) x[1], &k), &o) == 0) fake_stat_own(r, (struct kstat*) x[1], &o);
         else fake_stat(r, (struct kstat*) x[1]);
         return r;
     }
@@ -1885,7 +2061,19 @@ static long emulate(long nr, const uint64_t* x) {
     case NR_chdir: {
         dirfd = AT_FDCWD;
         path = (const char*) x[0];
-        ON_HOST(1, sys(NR_chdir, host, 0, 0, 0));
+        char host[PATH_MAX];
+        long r = host_path(dirfd, path, 1, host);
+        if (r < 0) return r;
+        cwd_forget();
+        r = sys(NR_chdir, host, 0, 0, 0);
+        cwd_forget();
+        return r;
+    }
+    case NR_fchdir: { /* trapped only to keep the working directory cache right */
+        cwd_forget();
+        long r = sys(NR_fchdir, x[0], 0, 0, 0);
+        cwd_forget();
+        return r;
     }
     case NR_chroot: return do_chroot((const char*) x[0]);
     case NR_mount: return do_mount((const char*) x[0], (const char*) x[1], (long) x[3]);
@@ -2304,6 +2492,17 @@ static char stack_switched[STACKS];
 
 extern void burrow_call_on_stack(long a, void* b, void* c, void* fn, char* top);
 
+/* Kestrel: the calling thread's id: the owner of the stack of ours the handler runs on (claim_stack() asked
+ * the kernel already), else gettid(). */
+long current_tid(void) {
+    char* here = (char*) __builtin_frame_address(0);
+    if (stacks != 0 && here > stacks && here <= stacks + (long) STACKS * STACK_SIZE) {
+        int owner = __atomic_load_n(&stack_owner[(here - 1 - stacks) / STACK_SIZE], __ATOMIC_RELAXED);
+        if (owner > 0) return owner;
+    }
+    return sys(NR_gettid, 0, 0, 0, 0);
+}
+
 static int claim_stack(void) {
     int tid = (int) sys(NR_gettid, 0, 0, 0, 0);
     for (int pass = 0; stacks != 0 && pass < 2; pass++) {
@@ -2330,20 +2529,75 @@ static int claim_stack(void) {
  * may have put the handler. Signals are blocked until then (sa_mask): one
  * would go at the top of the guest's sigaltstack, over our frame. Then the
  * guest's mask is back, so that they interrupt a blocking emulated call. */
+static int may_block(const struct ksiginfo* info);
 static void on_our_stack(int sig, struct ksiginfo* info, struct kucontext* uc) {
     int slot = (int) (((char*) __builtin_frame_address(0) - stacks) / STACK_SIZE);
     struct kstack ours = {stacks + (long) slot * STACK_SIZE, 0, STACK_SIZE};
     stack_switched[slot] = !(uc->stack.flags & 2 /* SS_DISABLE */) &&
                            sys(NR_sigaltstack, &ours, &saved_stack[slot], 0, 0) == 0;
-    sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+    if (may_block(info)) sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
     on_sigsys(sig, info, uc);
+}
+
+/* Kestrel: whether our trap of @nr may wait (a FIFO's open, a socket, a SysV semaphore, a terminal drain): only
+ * those get the guest's mask back for the emulation, so that a signal interrupts them. The others run with every
+ * signal but SIGSYS blocked, which saves a call; a signal arriving meanwhile waits until the trap returns (a stat on
+ * a stalled FUSE folder, /sdcard, delays Ctrl-C until it ends). */
+static int may_block(const struct ksiginfo* info) {
+    if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA) return 1; /* not ours: the guest's handler runs */
+    switch (info->syscall) {
+    case NR_newfstatat: case NR_fstat: case NR_statx: case NR_faccessat: case NR_faccessat2: case NR_readlinkat:
+    case NR_getcwd: case NR_getdents64: case NR_chdir: case NR_fchdir: case NR_statfs: case NR_fstatfs: case NR_truncate:
+    case NR_getxattr: case NR_lgetxattr: case NR_listxattr: case NR_llistxattr: case NR_setxattr: case NR_lsetxattr:
+    case NR_removexattr: case NR_lremovexattr: case NR_fsetxattr: case NR_fremovexattr: case NR_inotify_add_watch:
+    case NR_mknodat: case NR_mkdirat: case NR_unlinkat: case NR_symlinkat: case NR_linkat: case NR_renameat:
+    case NR_renameat2: case NR_fchmodat: case NR_fchmodat2: case NR_fchmod: case NR_fchownat: case NR_fchown:
+    case NR_utimensat: case NR_uname: case NR_getuid: case NR_geteuid: case NR_getgid: case NR_getegid:
+    case NR_getresuid: case NR_getresgid: case NR_setuid: case NR_setgid: case NR_setreuid: case NR_setregid:
+    case NR_setresuid: case NR_setresgid: case NR_setfsuid: case NR_setfsgid: case NR_getgroups: case NR_setgroups:
+    case NR_capget: case NR_capset: case NR_rt_sigaction: case NR_rt_sigprocmask: case NR_rt_sigreturn:
+    case NR_getsockname: case NR_getpeername: case NR_mmap: case NR_mprotect: case NR_lseek:
+        return 0;
+    }
+    return 1;
+}
+
+/* Kestrel: the calls that need a few hundred bytes of stack and make no host call, answered on the stack the kernel
+ * put the frame on: no stack of ours (gettid), no sigaltstack swap (no host call, so no nested trap), no mask
+ * restore. Not when a guest filter must be probed or a CLONE_FS child's root is still to be taken. 1 if done. */
+static int small_trap(struct ksiginfo* info, struct kucontext* uc) {
+    if (info->code != SYS_SECCOMP || info->errno_ != TRAP_DATA || cfg.fs_child != 0 ||
+        __atomic_load_n(&cfg.guest_filtered, __ATOMIC_RELAXED))
+        return 0;
+    uint64_t* x = uc->mcontext.regs;
+    switch (info->syscall) {
+    case NR_getuid: x[0] = id(RUID); return 1;
+    case NR_geteuid: x[0] = id(EUID); return 1;
+    case NR_getgid: x[0] = id(RGID); return 1;
+    case NR_getegid: x[0] = id(EGID); return 1;
+    case NR_rt_sigprocmask:
+        x[0] = (uint64_t) do_sigprocmask(&uc->sigmask, (long) x[0], (const uint64_t*) x[1], (uint64_t*) x[2], (long) x[3]);
+        return 1;
+    case NR_rt_sigreturn: /* as in on_trap() */
+        ((struct kucontext*) (uc->mcontext.sp + 128))->sigmask &= ~SIGSYS_BIT;
+        uc->mcontext.pc = (uintptr_t) burrow_gadget;
+        return 1;
+    }
+    return 0;
 }
 
 static void on_sigsys_entry(int sig, struct ksiginfo* info, struct kucontext* uc) {
     uint64_t start = stats ? ticks() : 0;
+    if (small_trap(info, uc)) {
+        if (stats) {
+            count(info, stats->emulated, start);
+            count(info, stats->total, start);
+        }
+        return;
+    }
     int slot = claim_stack();
     if (slot < 0) {
-        sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
+        if (may_block(info)) sys(NR_rt_sigprocmask, SIG_SETMASK, &uc->sigmask, 0, 8);
         on_sigsys(sig, info, uc);
     } else {
         burrow_call_on_stack(sig, info, uc, (void*) on_our_stack, stacks + (long) (slot + 1) * STACK_SIZE);

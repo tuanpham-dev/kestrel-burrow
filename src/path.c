@@ -225,6 +225,115 @@ static void tidy(char* p) {
     p[to] = 0;
 }
 
+/* -- Working directory cache (Kestrel) ----------------------------------------------------
+ * A relative path cost a getcwd() and its translation to a guest path on every call. Each thread's
+ * guest working directory is kept (a slot per thread id: threads made without CLONE_FS, and vfork()
+ * children, which share the memory, have working directories of their own), valid while nothing
+ * that can move it has happened: chdir() and fchdir() (both trapped) and chroot() forget every slot,
+ * a bump of the path cache's counter (a rename, rmdir, mount...) makes them stale, and a process
+ * sharing its working directory with another one without sharing the memory (clone(CLONE_FS)
+ * without CLONE_VM) or a thread that unshared it never uses the cache. Without -g there is none. */
+#define CWD_SLOTS 16
+struct cwdslot {
+    uint64_t seq; /* odd: being written */
+    uint64_t epoch, gen;
+    long tid, length;
+    char guest[PATH_MAX];
+};
+static struct cwdslot cwdcache[CWD_SLOTS];
+static uint64_t cwd_epoch;
+static int cwd_off;
+
+void cwd_forget(void) { __atomic_add_fetch(&cwd_epoch, 1, __ATOMIC_ACQ_REL); }
+void cwd_disable(void) {
+    __atomic_store_n(&cwd_off, 1, __ATOMIC_RELAXED);
+    cwd_forget();
+}
+
+static uint64_t gen_now(void);
+static uint64_t* gen_counter(void);
+
+/* The guest working directory into @out (PATH_MAX), its length; -1 if not known. */
+static long cwd_get(long tid, char* out) {
+    if (__atomic_load_n(&cwd_off, __ATOMIC_RELAXED) || !gen_counter()) return -1;
+    struct cwdslot* c = &cwdcache[(unsigned long) tid % CWD_SLOTS];
+    uint64_t q = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    if ((q & 1) || __atomic_load_n(&c->tid, __ATOMIC_RELAXED) != tid ||
+        __atomic_load_n(&c->epoch, __ATOMIC_RELAXED) != __atomic_load_n(&cwd_epoch, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&c->gen, __ATOMIC_RELAXED) != gen_now())
+        return -1;
+    long n = __atomic_load_n(&c->length, __ATOMIC_RELAXED);
+    if (n <= 0 || n >= PATH_MAX) return -1;
+    memcpy(out, c->guest, (size_t) n + 1);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&c->seq, __ATOMIC_RELAXED) != q) return -1;
+    out[n] = 0;
+    return n;
+}
+
+/* @epoch and @gen: read before the getcwd() that gave @guest. */
+static void cwd_put(long tid, uint64_t epoch, uint64_t gen, const char* guest, long n) {
+    if (__atomic_load_n(&cwd_off, __ATOMIC_RELAXED) || !gen_counter() || n <= 0 || n >= PATH_MAX) return;
+    struct cwdslot* c = &cwdcache[(unsigned long) tid % CWD_SLOTS];
+    uint64_t q = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+    if ((q & 1) || !__atomic_compare_exchange_n(&c->seq, &q, q + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&c->tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->epoch, epoch, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->gen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->length, n, __ATOMIC_RELAXED);
+    memcpy(c->guest, guest, (size_t) n + 1);
+    __atomic_store_n(&c->seq, q + 2, __ATOMIC_RELEASE);
+}
+
+/* -- Directory descriptor cache (Kestrel) ---------------------------------------------------
+ * A path relative to a directory descriptor (openat(dirfd, ...), fstatat(dirfd, ...): fts, find, rm -r, git)
+ * cost a readlink() of /proc/self/fd/N for the directory's path, a procfs lookup. Each process keeps the
+ * host path of the directories it has looked up, keyed by descriptor, device and inode (checked with one
+ * fstat() of the descriptor, so a descriptor closed and reused for another directory never matches) and
+ * the path cache's counter (a rename or rmdir in the guest makes them stale). Changes made outside the
+ * guest are not seen, as for the path cache. Without -g there is none. */
+#define FDDIR_SLOTS 64
+#define FDDIR_TEXT 480
+struct fddirslot {
+    uint64_t seq; /* odd: being written */
+    uint64_t dev, ino, gen;
+    long fd, length;
+    char host[FDDIR_TEXT];
+};
+static struct fddirslot fddircache[FDDIR_SLOTS];
+
+/* fd_path() of the descriptor @fd, PATH_MAX bytes. */
+static long dirfd_path(long fd, char* host) {
+    struct kstat st;
+    if (!gen_counter() || sys(NR_fstat, fd, &st, 0, 0) < 0 || (st.mode & S_IFMT) != S_IFDIR) return fd_path(fd, host, PATH_MAX);
+    struct fddirslot* c = &fddircache[(unsigned long) fd % FDDIR_SLOTS];
+    uint64_t gen = gen_now(), q = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+    if (!(q & 1) && __atomic_load_n(&c->fd, __ATOMIC_RELAXED) == fd && __atomic_load_n(&c->dev, __ATOMIC_RELAXED) == st.dev &&
+        __atomic_load_n(&c->ino, __ATOMIC_RELAXED) == st.ino && __atomic_load_n(&c->gen, __ATOMIC_RELAXED) == gen) {
+        long n = __atomic_load_n(&c->length, __ATOMIC_RELAXED);
+        if (n > 0 && n < FDDIR_TEXT) {
+            memcpy(host, c->host, (size_t) n);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&c->seq, __ATOMIC_RELAXED) == q) {
+                host[n] = 0;
+                return n;
+            }
+        }
+    }
+    long n = fd_path(fd, host, PATH_MAX);
+    if (n <= 0 || n >= FDDIR_TEXT || host[0] != '/') return n;
+    q = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+    if ((q & 1) || !__atomic_compare_exchange_n(&c->seq, &q, q + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return n;
+    __atomic_store_n(&c->fd, fd, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->dev, st.dev, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->ino, st.ino, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->gen, gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->length, n, __ATOMIC_RELAXED);
+    memcpy(c->host, host, (size_t) n);
+    __atomic_store_n(&c->seq, q + 2, __ATOMIC_RELEASE);
+    return n;
+}
+
 /* guest_absolute(); with @outside, a path relative to a directory the guest
  * cannot see (opened before a chroot(): Chromium's sandbox keeps /proc so)
  * becomes its host path in @out, which the kernel resolves as from that
@@ -239,11 +348,28 @@ static long absolute(long dirfd, const char* path, char* out, int* outside) {
     char host[PATH_MAX];
     long r;
     if (dirfd == AT_FDCWD) {
+        int cached = !__atomic_load_n(&cwd_off, __ATOMIC_RELAXED) && gen_counter();
+        long tid = cached ? current_tid() : 0;
+        long n = cached ? cwd_get(tid, out) : -1;
+        if (n > 0) {
+            if (n > 1) out[n++] = '/';
+            r = join(out, out, n, path);
+            if (r >= 0) tidy(out);
+            return r < 0 ? r : 0;
+        }
+        uint64_t epoch = __atomic_load_n(&cwd_epoch, __ATOMIC_ACQUIRE), gen = gen_now();
         r = sys(NR_getcwd, host, PATH_MAX, 0, 0);
         if (r < 0) return r;
+        n = host_to_guest(host, out, PATH_MAX);
+        if (n < 0) return n;
+        if (cached) cwd_put(tid, epoch, gen, out, n);
+        if (n > 1) out[n++] = '/';
+        r = join(out, out, n, path);
+        if (r >= 0) tidy(out);
+        return r < 0 ? r : 0;
     } else {
         if ((int) dirfd < 0) return -EBADF;
-        r = fd_path((int) dirfd, host, PATH_MAX);
+        r = dirfd_path((int) dirfd, host);
         if (r < 0) return -EBADF;
         if (host[0] != '/') return -ENOTDIR; /* a pipe, a socket... */
     }
@@ -420,6 +546,9 @@ void pathcache_invalidate(void) {
     if (g) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE);
 }
 
+/* Kestrel: the shared counter page (second word: the owner store's counter, see trap.c), 0 if none. */
+uint64_t* pathcache_page(void) { return gen_counter(); }
+
 void pathcache_reset_local(void) {
     memset(dircache, 0, sizeof(dircache));
     memset(linkcache, 0, sizeof(linkcache));
@@ -430,6 +559,10 @@ void pathcache_reset_local(void) {
 void pathcache_fork_child(void) {
     for (int i = 0; i < LINKCACHE_SLOTS; i++)
         if (linkcache[i].seq & 1) memset(&linkcache[i], 0, sizeof(linkcache[i]));
+    for (int i = 0; i < CWD_SLOTS; i++)
+        if (cwdcache[i].seq & 1) cwdcache[i].seq = 0, cwdcache[i].tid = 0;
+    for (int i = 0; i < FDDIR_SLOTS; i++)
+        if (fddircache[i].seq & 1) fddircache[i].seq = 0, fddircache[i].fd = -1;
 }
 
 static uint64_t gen_now(void) {
@@ -463,6 +596,15 @@ static void dircache_put(const char* p, long n, uint64_t gen) {
     __atomic_store_n(&s->key, key, __ATOMIC_RELAXED);
     __atomic_store_n(&s->meta, meta, __ATOMIC_RELAXED);
     __atomic_store_n(&s->check, key ^ meta ^ 0x9e3779b97f4a7c15ull, __ATOMIC_RELEASE);
+}
+
+/* Whether the folders of the absolute, tidy guest path @p are all known real directories (the directory
+ * cache, or the root): the kernel then resolves its last component as the walk would, a symlink apart. */
+static int parent_cached(const char* p) {
+    long slash = length_of(p) - 1;
+    if (slash > 0 && p[slash] == '/') return 0; /* a trailing slash: the kernel follows the last component */
+    while (slash > 0 && p[slash] != '/') slash--;
+    return slash <= 0 || dircache_has(p, slash);
 }
 
 /* -- Symlink cache (Kestrel) --------------------------------------------------------------
@@ -793,6 +935,11 @@ long host_fd(long dirfd, const char* path, int follow, char* host, long* fd) {
     uint64_t start = stats_start();
     r = host_of(guest, length_of(guest), host);
     if (r < 0) return r;
+    /* Kestrel: a last component in a known folder, not followed: the caller's own call on @host is the answer. */
+    if (!follow && parent_cached(guest)) {
+        stats_step(STATS_PROBE, start);
+        return 0;
+    }
     struct open_how how = {O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), 0, RESOLVE_NO_SYMLINKS};
     r = open_how_host(host, &how);
     if (r != -ELOOP) {
@@ -819,6 +966,14 @@ long open_direct(long dirfd, const char* path, long flags, long mode) {
     if (r < 0) return r;
     /* No binding here, but after a chroot() the root may be, or hold, a read-only folder: ro_open() judges it. */
     if (under_read_only(host)) return -ELOOP;
+    /* Kestrel: without openat2 (Android 14 and 15 apps), a file in a known folder is opened in one call, refused
+     * if it is a symlink (O_NOFOLLOW: ELOOP, then the walk). Not for O_PATH, which opens the symlink itself. */
+    char known[LINKCACHE_TEXT];
+    if (no_openat2 && !(flags & O_PATH) && parent_cached(guest) && linkcache_get(guest, length_of(guest), known) < 0) {
+        r = sys(NR_openat, AT_FDCWD, host, flags | O_NOFOLLOW, flags & (O_CREAT | 020000000) ? mode & 07777 : 0);
+        stats_step(STATS_OPEN, start);
+        return r;
+    }
     struct open_how how = {(uint64_t) flags, flags & O_CREAT ? (uint64_t) mode & 07777 : 0, RESOLVE_NO_SYMLINKS};
     r = open_how_host(host, &how);
     stats_step(STATS_OPEN, start);

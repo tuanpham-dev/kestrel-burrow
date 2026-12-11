@@ -45,7 +45,7 @@
 
 enum {
     NR_setxattr = 5, NR_lsetxattr = 6, NR_fsetxattr = 7, NR_getxattr = 8, NR_fgetxattr = 10, NR_flistxattr = 13, NR_fremovexattr = 16, NR_lgetxattr = 9, NR_listxattr = 11, NR_llistxattr = 12,
-    NR_removexattr = 14, NR_lremovexattr = 15, NR_getcwd = 17, NR_fcntl = 25, NR_ioctl = 29, NR_inotify_add_watch = 27,
+    NR_removexattr = 14, NR_lremovexattr = 15, NR_getcwd = 17, NR_fchdir = 50, NR_fcntl = 25, NR_ioctl = 29, NR_inotify_add_watch = 27,
     NR_mknodat = 33, NR_mkdirat = 34, NR_unlinkat = 35, NR_symlinkat = 36, NR_linkat = 37, NR_renameat = 38,
     NR_statfs = 43, NR_fstatfs = 44, NR_fchmod = 52, NR_truncate = 45, NR_faccessat = 48, NR_chdir = 49, NR_chroot = 51, NR_fchmodat = 53, NR_fchownat = 54,
     NR_fchown = 55, NR_openat = 56, NR_close = 57, NR_getdents64 = 61, NR_lseek = 62, NR_read = 63, NR_write = 64, NR_pread64 = 67,
@@ -331,8 +331,13 @@ long ro_guard(const char* host);
 long host_fd(long dirfd, const char* path, int follow, char* host, long* fd);
 /* Path cache (Kestrel): forget every cached directory, in every guest process. */
 void pathcache_invalidate(void);
+/* Working directory cache (Kestrel): forget every thread's (chdir, fchdir, chroot); never use it in this
+ * process (its working directory is shared with another process, or a thread unshared its own). */
+void cwd_forget(void);
+void cwd_disable(void);
 /* Path cache (Kestrel): forget this process's cached directories (its root changed). */
 void pathcache_reset_local(void);
+uint64_t* pathcache_page(void);
 void pathcache_fork_child(void);
 /* openat() in one walk, when the kernel resolves the path as we would: a
  * plain path and no symlink. -ELOOP, -EINVAL (openat2() is stricter) and
@@ -341,6 +346,9 @@ long open_direct(long dirfd, const char* path, long flags, long mode);
 
 /* trap.c */
 void install_handler(void);
+long current_tid(void); /* the calling thread's id, without a syscall inside the handler */
+/* Owner cache (Kestrel): retire every entry, in every guest process. */
+void owncache_forget(void);
 long install_filter(void);
 long emulate_execve(long dirfd, const char* path, char* const* argv, char* const* envp, long flags);
 
