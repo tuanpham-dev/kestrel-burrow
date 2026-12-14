@@ -1319,7 +1319,7 @@ static long do_uevent_socket(const uint64_t* x) {
     return sys(NR_socket, x[0], x[1], 0 /* NETLINK_ROUTE */, 0);
 }
 
-/* DRM_IOCTL_VERSION: the guest's render node is KGSL, which knows no DRM
+/* DRM_IOCTL_VERSION: the guest's render node is KGSL (or, for video only, the dma-heap), which knows no DRM
  * ioctl, and Chromium's GPU process dies without a version. KGSL answers as
  * "kgsl": Mesa's loader is told its driver (zink), Turnip's msm probe skips
  * any name but "msm". */
@@ -1331,7 +1331,10 @@ static long do_drm_version(const uint64_t* x) {
     if (r != -25 /* ENOTTY */ && r != -EINVAL) return r;
     char target[32];
     if (fd_path((int) x[0], target, sizeof(target)) < 0) return r;
-    if (!same(target, "/dev/kgsl-3d0")) return r;
+    /* the video entry's render node (the dma-heap device) answers as "kestrel-va": libva only checks
+     * that the node is a DRM one before it loads Kestrel's driver by name */
+    int va = same(target, "/dev/dma_heap/system");
+    if (!va && !same(target, "/dev/kgsl-3d0")) return r;
     struct drm_version {
         int major, minor, patchlevel;
         size_t name_length;
@@ -1342,7 +1345,9 @@ static long do_drm_version(const uint64_t* x) {
         char* desc;
     }* v = (struct drm_version*) x[2];
     if (v == 0) return -EFAULT;
-    static const char* const strings[] = {"kgsl", "20260101", "Qualcomm KGSL (Burrow)"};
+    static const char* const kgsl[] = {"kgsl", "20260101", "Qualcomm KGSL (Burrow)"};
+    static const char* const kva[] = {"kestrel-va", "20260101", "Kestrel video entry (Burrow)"};
+    const char* const* strings = va ? kva : kgsl;
     size_t* lengths[] = {&v->name_length, &v->date_length, &v->desc_length};
     char* buffers[] = {v->name, v->date, v->desc};
     v->major = 1, v->minor = 0, v->patchlevel = 0;
@@ -1621,6 +1626,10 @@ static long open_as_root(long nr, const char* host, long flags, long a, long b) 
         char final[PATH_MAX];
         if (l2s_file(host, final)) return open_as_root(nr, final, flags, a, b);
     }
+    /* the dma-heap device, the video entry's render node (kestrel-run's va_bindings): an app may open it
+     * read-only but not read-write, which libva's callers ask for */
+    if (r == -EACCES && nr == NR_openat && (flags & 3) == O_RDWR && !(flags & O_PATH) && same(host, "/dev/dma_heap/system"))
+        r = sys(nr, AT_FDCWD, host, flags & ~3L, b);
     int proc = r == -EACCES && !(flags & O_PATH) ? proc_file(host) : -1;
     if (proc >= 0) return proc_open(proc, flags);
     if (r != -EACCES || id(FSUID) != 0 || (flags & O_PATH)) return r;
