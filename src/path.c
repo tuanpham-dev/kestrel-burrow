@@ -972,7 +972,8 @@ long open_direct(long dirfd, const char* path, long flags, long mode) {
     if (no_openat2 && !(flags & O_PATH) && parent_cached(guest) && linkcache_get(guest, length_of(guest), known) < 0) {
         r = sys(NR_openat, AT_FDCWD, host, flags | O_NOFOLLOW, flags & (O_CREAT | 020000000) ? mode & 07777 : 0);
         stats_step(STATS_OPEN, start);
-        return r;
+        /* With O_DIRECTORY the kernel says ENOTDIR, not ELOOP, for a symlink (opendir("/lib")): the walk decides. */
+        return r == -ENOTDIR && (flags & O_DIRECTORY) ? -ELOOP : r;
     }
     struct open_how how = {(uint64_t) flags, flags & O_CREAT ? (uint64_t) mode & 07777 : 0, RESOLVE_NO_SYMLINKS};
     r = open_how_host(host, &how);
